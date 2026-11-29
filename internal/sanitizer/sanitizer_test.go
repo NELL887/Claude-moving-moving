@@ -1,6 +1,7 @@
 package sanitizer
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,8 @@ func sampleJSONL() string {
 		`{"type":"api-request","sessionId":"old-sess-1","id":"req_secret"}`,
 		`{"type":"atis-latch","sessionId":"old-sess-1","atis":true}`,
 		`{"type":"user","sessionId":"old-sess-1","uuid":"u1","cwd":"/Users/alice/my-app","gitBranch":"main","requestId":"req_1","serverClassifierContext":"ctx","timestamp":"2026-11-24T10:00:00Z","message":{"role":"user","content":"帮我修复登录接口的 500 报错"}}`,
-		`{"type":"assistant","sessionId":"old-sess-1","uuid":"a1","parentUuid":"u1","cwd":"/Users/alice/my-app","requestId":"req_2","wireIngestContext":"secret","timestamp":"2026-11-24T10:00:05Z","message":{"id":"msg_123","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"thinking","thinking":"internal thought","signature":"ENCRYPTED_SIG_ACCOUNT_A"},{"type":"text","text":"我先查看 auth.go 中的空指针问题。"},{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"/Users/alice/my-app/auth.go"}}]}}`,
+		`{"type":"assistant","sessionId":"old-sess-1","uuid":"a_think_only","parentUuid":"u1","cwd":"/Users/alice/my-app","timestamp":"2026-11-24T10:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"only thinking","signature":"SIG_THINK_ONLY"}]}}`,
+		`{"type":"assistant","sessionId":"old-sess-1","uuid":"a1","parentUuid":"a_think_only","cwd":"/Users/alice/my-app","requestId":"req_2","wireIngestContext":"secret","timestamp":"2026-11-24T10:00:05Z","message":{"id":"msg_123","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"thinking","thinking":"internal thought","signature":"ENCRYPTED_SIG_ACCOUNT_A"},{"type":"text","text":"我先查看 auth.go 中的空指针问题。"},{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"/Users/alice/my-app/auth.go"}}]}}`,
 		`{"type":"user","sessionId":"old-sess-1","uuid":"u2","parentUuid":"a1","cwd":"/Users/alice/my-app","timestamp":"2026-11-24T10:00:06Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"package auth\nfunc Login() {}"}]}}`,
 	}, "\n") + "\n"
 }
@@ -38,11 +40,14 @@ func TestCleanForkAndBundleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CleanForkSession failed: %v", err)
 	}
-	if res.ThinkingBlocksDrop != 1 {
-		t.Fatalf("expected 1 thinking block dropped, got %d", res.ThinkingBlocksDrop)
+	if res.ThinkingBlocksDrop != 2 {
+		t.Fatalf("expected 2 thinking blocks dropped, got %d", res.ThinkingBlocksDrop)
 	}
-	if res.InternalRecordsDrop != 2 {
-		t.Fatalf("expected 2 internal records dropped, got %d", res.InternalRecordsDrop)
+	if res.InternalRecordsDrop != 3 {
+		t.Fatalf("expected 3 internal/empty records dropped, got %d", res.InternalRecordsDrop)
+	}
+	if res.LastAssistantUUID == "" || res.CompletedTurns != 1 {
+		t.Fatalf("expected LastAssistantUUID and CompletedTurns=1, got uuid=%q turns=%d", res.LastAssistantUUID, res.CompletedTurns)
 	}
 	if res.EncodedProject != "D--Work-my-app" {
 		t.Fatalf("unexpected EncodedProject: %s", res.EncodedProject)
@@ -60,6 +65,23 @@ func TestCleanForkAndBundleRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(outText, "帮我修复登录接口的 500 报错") || !strings.Contains(outText, "Migrated Login Fix") {
 		t.Errorf("sanitized output missing expected conversation content")
+	}
+
+	// Verify unbroken parentUuid chain (no dangling parent after skipping a_think_only)
+	seenUUIDs := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(outText), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid jsonl line: %v", err)
+		}
+		if p, ok := rec["parentUuid"].(string); ok && p != "" {
+			if !seenUUIDs[p] {
+				t.Fatalf("dangling parentUuid %q not found in earlier written records", p)
+			}
+		}
+		if u, ok := rec["uuid"].(string); ok && u != "" {
+			seenUUIDs[u] = true
+		}
 	}
 
 	// Test portable bundle export + import round-trip

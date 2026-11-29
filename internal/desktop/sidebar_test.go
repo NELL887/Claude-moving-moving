@@ -70,17 +70,35 @@ func TestDetectAndPushToDesktopSidebar(t *testing.T) {
 	if idxMap["cliSessionId"] != res.CLISessionID {
 		t.Fatalf("cliSessionId mismatch: %v != %s", idxMap["cliSessionId"], res.CLISessionID)
 	}
+	if idxMap["lastAssistantCliSessionId"] != res.CLISessionID {
+		t.Fatalf("lastAssistantCliSessionId mismatch: %v != %s", idxMap["lastAssistantCliSessionId"], res.CLISessionID)
+	}
+	if idxMap["lastAssistantUuid"] == "" || idxMap["lastAssistantUuid"] != res.ForkResult.LastAssistantUUID {
+		t.Fatalf("lastAssistantUuid mismatch: %v != %s", idxMap["lastAssistantUuid"], res.ForkResult.LastAssistantUUID)
+	}
+	if idxMap["completedTurns"] != float64(1) {
+		t.Fatalf("expected completedTurns=1, got %v", idxMap["completedTurns"])
+	}
+	if fp, ok := idxMap["folderPlace"].(map[string]any); !ok || fp["cwd"] != "/Users/demo/app" {
+		t.Fatalf("unexpected folderPlace: %#v", idxMap["folderPlace"])
+	}
+	if idxMap["turnBoxDeclared"] != true || idxMap["turnBoxMounted"] != true {
+		t.Fatalf("expected turnBoxDeclared/turnBoxMounted true")
+	}
 	if idxMap["title"] != "Transferred Fix" {
 		t.Fatalf("unexpected title: %v", idxMap["title"])
 	}
 
-	// Verify forked .jsonl stripped SIG_OLD
+	// Verify forked .jsonl stripped SIG_OLD and contains lastAssistantUuid
 	forkData, err := os.ReadFile(res.ForkResult.OutputPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(forkData), "SIG_OLD") {
 		t.Fatalf("forked jsonl leaked thinking signature!")
+	}
+	if !strings.Contains(string(forkData), res.ForkResult.LastAssistantUUID) {
+		t.Fatalf("forked jsonl does not contain lastAssistantUuid %s", res.ForkResult.LastAssistantUUID)
 	}
 }
 

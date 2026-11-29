@@ -193,28 +193,71 @@ func PushToDesktopSidebar(opts PushOptions) (*PushResult, error) {
 		return nil, err
 	}
 
-	// 2. Write Claude Desktop local_<uuid>.json index entry pointing to forkRes.NewSessionID
+	// 2. Write Claude Desktop local_<uuid>.json index entry matching real Desktop schema
 	localID := "local_" + sanitizer.NewUUIDv4()
 	nowMs := time.Now().UnixMilli()
+	createdMs := forkRes.FirstTimestampMs
+	if createdMs <= 0 {
+		createdMs = nowMs
+	}
+	lastActivityMs := nowMs
+	lastUserMs := forkRes.LastUserTimestampMs
+	if lastUserMs <= 0 {
+		lastUserMs = lastActivityMs
+	}
+
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = "claude-sonnet-4-5"
 	}
 
+	realCwd := forkRes.TargetCwd
+	if resolved, err := filepath.EvalSymlinks(forkRes.TargetCwd); err == nil && resolved != "" {
+		realCwd = resolved
+	}
+
+	completedTurns := forkRes.CompletedTurns
+	if completedTurns <= 0 {
+		completedTurns = 1
+	}
+
 	sidebarDoc := map[string]any{
-		"sessionId":            localID,
-		"cliSessionId":         forkRes.NewSessionID,
-		"cwd":                  forkRes.TargetCwd,
-		"originCwd":            forkRes.TargetCwd,
-		"title":                title,
-		"titleSource":          "user",
-		"model":                model,
-		"createdAt":            nowMs,
-		"lastActivityAt":       nowMs,
-		"lastFocusedAt":        nowMs,
-		"isArchived":           false,
-		"permissionMode":       "default",
-		"chromePermissionMode": "default",
+		"sessionId":                 localID,
+		"cliSessionId":              forkRes.NewSessionID,
+		"lastAssistantCliSessionId": forkRes.NewSessionID,
+		"cwd":                       forkRes.TargetCwd,
+		"originCwd":                 forkRes.TargetCwd,
+		"folderPlace": map[string]any{
+			"cwd":      forkRes.TargetCwd,
+			"realPath": realCwd,
+		},
+		"title":                    title,
+		"titleSource":              "user",
+		"titleSetAtMs":             float64(nowMs),
+		"model":                    model,
+		"completedTurns":           completedTurns,
+		"createdAt":                createdMs,
+		"indexedAt":                createdMs,
+		"lastActivityAt":           lastActivityMs,
+		"lastFocusedAt":            lastActivityMs,
+		"lastTurnEdgeAt":           lastActivityMs,
+		"latestUserFrameAt":        lastUserMs,
+		"isArchived":               false,
+		"autoChosenInApp":          true,
+		"permissionMode":           "default",
+		"chromePermissionMode":     "default",
+		"turnBoxDeclared":          true,
+		"turnBoxMounted":           true,
+		"interruptedAwaitingPerson": nil,
+		"startedFromEnvironmentId":  nil,
+		"alwaysAllowedReasons":     []string{},
+		"sessionPermissionUpdates": []any{},
+		"spawnSeed":                map[string]any{},
+	}
+	if forkRes.LastAssistantUUID != "" {
+		sidebarDoc["lastAssistantUuid"] = forkRes.LastAssistantUUID
+	} else if forkRes.LastWrittenUUID != "" {
+		sidebarDoc["lastAssistantUuid"] = forkRes.LastWrittenUUID
 	}
 
 	data, err := json.MarshalIndent(sidebarDoc, "", "  ")

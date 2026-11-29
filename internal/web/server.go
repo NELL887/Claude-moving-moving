@@ -81,7 +81,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	sessions := s.store.ListSessions("", "", "", 0)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
-		"version":      "1.0.0",
+		"version":      "1.0.1",
 		"os":           runtime.GOOS,
 		"arch":         runtime.GOARCH,
 		"executable":   exe,

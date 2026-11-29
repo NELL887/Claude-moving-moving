@@ -37,6 +37,12 @@ type CleanForkResult struct {
 	ThinkingBlocksDrop  int    `json:"thinkingBlocksDropped"`
 	InternalRecordsDrop int    `json:"internalRecordsDropped"`
 	MetadataFieldsDrop  int    `json:"metadataFieldsDropped"`
+	CompletedTurns      int    `json:"completedTurns"`
+	LastAssistantUUID   string `json:"lastAssistantUuid,omitempty"`
+	LastWrittenUUID     string `json:"lastWrittenUuid,omitempty"`
+	FirstTimestampMs    int64  `json:"firstTimestampMs,omitempty"`
+	LastTimestampMs     int64  `json:"lastTimestampMs,omitempty"`
+	LastUserTimestampMs int64  `json:"lastUserTimestampMs,omitempty"`
 }
 
 // Internal Claude Code record types tied to server/request telemetry or local file snapshots
@@ -71,7 +77,8 @@ var dropRecordFields = []string{
 }
 
 // CleanForkSession reads a Claude Code .jsonl transcript, strips thinking signatures & account-bound
-// metadata, rewrites sessionId & cwd, and writes a clean, standalone session file ready for `claude --resume`.
+// metadata, preserves an unbroken parentUuid chain, rewrites sessionId & cwd, and writes a clean,
+// standalone session file ready for `claude --resume` or Claude Desktop sidebar loading.
 func CleanForkSession(opts CleanForkOptions) (*CleanForkResult, error) {
 	if opts.SourceFilePath == "" {
 		return nil, fmt.Errorf("sourceFilePath is required")
@@ -128,7 +135,8 @@ func CleanForkSession(opts CleanForkOptions) (*CleanForkResult, error) {
 }
 
 // SanitizeJSONLStream streams and sanitizes a .jsonl file into dst.
-// It is also reused by the portable .csb-bundle exporter so exported bundles never contain signatures or account metadata.
+// It preserves an unbroken parentUuid chain even when thinking-only or internal records are skipped,
+// and tracks the rewritten lastAssistantUuid, completedTurns, and timestamps for Claude Desktop.
 func SanitizeJSONLStream(sourceFilePath string, dst io.Writer, newSessionID, targetCwd, newTitle string, maxToolOutput int) (*CleanForkResult, string, error) {
 	if maxToolOutput <= 0 {
 		maxToolOutput = 16000
@@ -141,16 +149,32 @@ func SanitizeJSONLStream(sourceFilePath string, dst io.Writer, newSessionID, tar
 
 	res := &CleanForkResult{NewSessionID: newSessionID}
 	discoveredCwd := ""
+
+	// uuidMap maps an original record UUID to either:
+	// - its freshly generated UUID (when the record is written), or
+	// - the mapped UUID of its parent (when a record is skipped, so children re-link cleanly!)
 	uuidMap := map[string]string{}
-	mapUUID := func(old string) string {
-		if old == "" {
+	writtenUUIDs := map[string]bool{}
+	lastWrittenUUID := ""
+
+	resolveParent := func(oldParent string) string {
+		if oldParent == "" {
 			return ""
 		}
-		if mapped, ok := uuidMap[old]; ok {
-			return mapped
+		if mapped, ok := uuidMap[oldParent]; ok {
+			if mapped == "" || writtenUUIDs[mapped] {
+				return mapped
+			}
 		}
+		// Fallback to the latest written node so no record is ever orphaned
+		return lastWrittenUUID
+	}
+
+	allocateUUID := func(oldUUID string) string {
 		fresh := NewUUIDv4()
-		uuidMap[old] = fresh
+		if oldUUID != "" {
+			uuidMap[oldUUID] = fresh
+		}
 		return fresh
 	}
 
@@ -170,48 +194,33 @@ func SanitizeJSONLStream(sourceFilePath string, dst io.Writer, newSessionID, tar
 						discoveredCwd = cwd
 					}
 					recType, _ := rec["type"].(string)
-					if dropRecordTypes[recType] {
+					oldUUID, _ := rec["uuid"].(string)
+					oldParent, _ := rec["parentUuid"].(string)
+
+					skipRecord := func() {
 						res.InternalRecordsDrop++
+						if oldUUID != "" {
+							// Bridge children of this skipped record directly to its resolved parent
+							uuidMap[oldUUID] = resolveParent(oldParent)
+						}
+					}
+
+					if dropRecordTypes[recType] {
+						skipRecord()
 						goto nextLine
 					}
 					if isSide, ok := rec["isSidechain"].(bool); ok && isSide {
-						res.InternalRecordsDrop++
+						skipRecord()
 						goto nextLine
 					}
 					// Only preserve safe conversational & metadata records
 					if recType != "user" && recType != "assistant" && recType != "custom-title" && recType != "last-prompt" && recType != "tools-used" {
-						res.InternalRecordsDrop++
+						skipRecord()
 						goto nextLine
 					}
 
-					// Strip account/request metadata fields
-					for _, field := range dropRecordFields {
-						if _, exists := rec[field]; exists {
-							delete(rec, field)
-							res.MetadataFieldsDrop++
-						}
-					}
-
-					// Rewrite sessionId, uuid, parentUuid, cwd
-					rec["sessionId"] = newSessionID
-					if oldU, ok := rec["uuid"].(string); ok && oldU != "" {
-						rec["uuid"] = mapUUID(oldU)
-					}
-					if oldP, ok := rec["parentUuid"].(string); ok && oldP != "" {
-						rec["parentUuid"] = mapUUID(oldP)
-					}
-					if oldSrc, ok := rec["sourceToolAssistantUUID"].(string); ok && oldSrc != "" {
-						rec["sourceToolAssistantUUID"] = mapUUID(oldSrc)
-					}
-					if targetCwd != "" {
-						if _, hasCwd := rec["cwd"]; hasCwd {
-							rec["cwd"] = targetCwd
-						}
-					}
-
-					// Sanitize message blocks (strip thinking + signature, cap huge tool_result)
+					// Sanitize message blocks BEFORE allocating UUID so thinking-only records can re-link cleanly
 					if msg, ok := rec["message"].(map[string]any); ok {
-						// Drop per-request API message id / usage / container hints that could confuse replay
 						delete(msg, "id")
 						if contentArr, ok := msg["content"].([]any); ok {
 							cleaned := make([]any, 0, len(contentArr))
@@ -236,11 +245,68 @@ func SanitizeJSONLStream(sourceFilePath string, dst io.Writer, newSessionID, tar
 								cleaned = append(cleaned, blk)
 							}
 							if len(cleaned) == 0 {
-								// If an assistant record ONLY had a thinking block, skip writing empty message
-								res.InternalRecordsDrop++
+								// Assistant record only contained a thinking block: skip AND re-link parent chain!
+								skipRecord()
 								goto nextLine
 							}
 							msg["content"] = cleaned
+						}
+					}
+
+					// Strip account/request metadata fields
+					for _, field := range dropRecordFields {
+						if _, exists := rec[field]; exists {
+							delete(rec, field)
+							res.MetadataFieldsDrop++
+						}
+					}
+
+					// Rewrite sessionId, uuid, parentUuid, leafUuid, cwd
+					rec["sessionId"] = newSessionID
+					var newRecUUID string
+					if oldUUID != "" {
+						newRecUUID = allocateUUID(oldUUID)
+						rec["uuid"] = newRecUUID
+					}
+					if oldParent != "" {
+						resolved := resolveParent(oldParent)
+						if resolved == "" {
+							rec["parentUuid"] = nil
+						} else {
+							rec["parentUuid"] = resolved
+						}
+					}
+					if oldLeaf, ok := rec["leafUuid"].(string); ok && oldLeaf != "" {
+						resolved := resolveParent(oldLeaf)
+						if resolved != "" {
+							rec["leafUuid"] = resolved
+						}
+					}
+					if oldSrc, ok := rec["sourceToolAssistantUUID"].(string); ok && oldSrc != "" {
+						resolved := resolveParent(oldSrc)
+						if resolved != "" {
+							rec["sourceToolAssistantUUID"] = resolved
+						}
+					}
+					if targetCwd != "" {
+						if _, hasCwd := rec["cwd"]; hasCwd {
+							rec["cwd"] = targetCwd
+						}
+					}
+
+					// Track timestamps & turn stats for Claude Desktop metadata
+					if tsStr, ok := rec["timestamp"].(string); ok && tsStr != "" {
+						if ts, terr := parseTimeAny(tsStr); terr == nil {
+							ms := ts.UnixMilli()
+							if res.FirstTimestampMs == 0 || ms < res.FirstTimestampMs {
+								res.FirstTimestampMs = ms
+							}
+							if ms > res.LastTimestampMs {
+								res.LastTimestampMs = ms
+							}
+							if recType == "user" && ms > res.LastUserTimestampMs {
+								res.LastUserTimestampMs = ms
+							}
 						}
 					}
 
@@ -249,6 +315,17 @@ func SanitizeJSONLStream(sourceFilePath string, dst io.Writer, newSessionID, tar
 						_, _ = writer.Write(outBytes)
 						_ = writer.WriteByte('\n')
 						res.LinesWritten++
+						if newRecUUID != "" {
+							writtenUUIDs[newRecUUID] = true
+							lastWrittenUUID = newRecUUID
+							res.LastWrittenUUID = newRecUUID
+						}
+						if recType == "assistant" {
+							res.CompletedTurns++
+							if newRecUUID != "" {
+								res.LastAssistantUUID = newRecUUID
+							}
+						}
 					}
 				}
 			}
@@ -278,6 +355,13 @@ func SanitizeJSONLStream(sourceFilePath string, dst io.Writer, newSessionID, tar
 	}
 
 	return res, discoveredCwd, nil
+}
+
+func parseTimeAny(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Parse(time.RFC3339, s)
 }
 
 func trimToolResultBlock(blk map[string]any, maxChars int) {
