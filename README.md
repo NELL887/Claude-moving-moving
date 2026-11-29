@@ -22,7 +22,8 @@
    - macOS 路径是 `/Users/xxx/app`，Windows 路径是 `D:\Work\app`，编码规则完全不同。
 
 **Claude Session Bridge（简称 CSB）把这些问题一次性解决：**
-- 📌 **一键推送到 Claude Desktop 左侧边栏**：把账号 A 的旧对话自动清洗签名后，直接搬进账号 B 的桌面端 Code 左侧边栏，重启即可点开继续聊！
+- 🚚 **账号 A → 账号 B 侧边栏一键批量搬家 + 自动去重（v1.1 新增 🔥）**：自动比对两个 Claude Desktop 账号的 Code 侧边栏差异，已存在的对话自动去重跳过，未迁移的对话一键批量清洗签名、补齐完整续聊字段并写入新账号侧边栏（也支持中栏多选任意条目批量推送）。
+- 📌 **单条推送到 Claude Desktop 左侧边栏**：把账号 A 的旧对话自动清洗签名、修复断链后，搬进账号 B 的桌面端 Code 左侧边栏，重启即可点开继续聊！
 - 🔌 **一次挂载本地 MCP，全端通用**：同时打通 **Claude Desktop（Code）**、**终端 CLI**、**VS Code / Cursor**，换任何账号都能一句话让 Claude 读取任意历史记录。
 - 🧬 **Clean Fork 干净克隆**：自动剥离 `thinking` 加密签名和旧账号元数据，终端 `claude --resume` 零报错。
 - 📦 **macOS ↔ Windows 跨机迁移包**：一键导出脱敏 `.csb-bundle.zip`，到另一台电脑导入并自动映射项目路径。
@@ -64,18 +65,27 @@
 
 ### 场景 1：把旧账号对话直接搬进「新账号的 Claude Desktop 左侧边栏」（最直观 ⭐）
 
-适合使用 **Claude Desktop 桌面端 App（Code 标签页）** 的用户：
+适合使用 **Claude Desktop 桌面端 App（Code 标签页）** 的用户，支持 **一键批量搬家（自动去重）** 与 **单条推送** 两种方式：
 
-1. 先登录好你的 **新账号（账号 B）**，并在 Claude Desktop 里点开过一次 **Code** 标签页。
-2. 打开 **Claude Session Bridge**，在中间列表点中你想搬过来的 **旧账号对话**。
-3. 点击右上角蓝色按钮 **「📌 推送到 Desktop 侧边栏」**，弹出如下窗口：
+#### 方式 1A：账号 A → 账号 B 一键批量搬家 + 自动去重（换号首选 🔥）
+1. 先在 Claude Desktop 登录好 **新账号（账号 B）**，并点开过一次 **Code** 标签页。
+2. 打开 **Claude Session Bridge**，点击右上角蓝色按钮 **「🚚 批量搬家 (A→B)」**：
+
+   ![账号 A 到账号 B 一键批量搬家与自动去重](docs/screenshots/06-batch-migrate.png)
+
+3. 软件会自动选中 **来源旧账号（账号 A）** 与带 **`★ 最近活跃`** 标记的 **目标新账号（账号 B）**，并自动完成三重比对去重（按 `cliSessionId`、历史迁移记录与标题+路径）：
+   - 标着 **`✨ 待迁移`** 的会话会自动勾选；
+   - 目标账号里已经有的会话会自动标灰并显示 **`✓ 已存在（去重）`**，反复点击绝不重复堆积。
+   - （也可以在中间会话列表点 **「☑️ 多选」**，按项目或关键词筛选后勾选任意几条批量推送。）
+4. 点击 **「🚚 开始一键批量迁移」**，工具会自动完成 Clean Fork 签名清洗、防 `parentUuid` 断链修复并补齐全部侧边栏续聊字段。
+5. **完全退出 Claude Desktop（macOS 按 `Cmd+Q`，Windows 右键托盘退出），再重新打开**——账号 A 的全部对话就会直接出现在账号 B 的 **Code 左侧边栏** 里，点开即可读懂上下文并继续聊！
+
+#### 方式 1B：只搬运单条对话
+1. 在中间列表点中你想搬过来的 **旧账号对话**，点击右上角 **「📌 推送到 Desktop 侧边栏」**：
 
    ![推送到 Desktop 侧边栏](docs/screenshots/02-desktop-sidebar-push.png)
 
-4. 工具会自动识别出本机登录过的几个账号目录，并自动用绿色标签标出 **`★ 最近活跃（可能是当前账号）`**——确认选中新账号那一行（也可以顺手改个好记的标题）。
-5. 点击 **「确认清洗并推送到侧边栏」**。
-   - 软件会在后台自动完成 **Clean Fork 签名清洗**（彻底剥离 `thinking` 加密签名和旧账号服务端字段），并在新账号的 `claude-code-sessions` 目录写入标准本地索引。
-6. **完全退出 Claude Desktop（macOS 按 `Cmd+Q`，Windows 右键托盘退出），再重新打开**——刚才那条旧对话就会直接出现在新账号的 **Code 左侧边栏** 里，点开就能接着聊！
+2. 确认选中带 **`★ 最近活跃`** 的新账号（可顺手修改显示标题），点击 **「确认清洗并推送到侧边栏」**，重启 Claude Desktop 即可看到。
 
 ---
 
@@ -141,6 +151,8 @@ csb list --limit 20                 # 列出所有账号/目录的最近会话
 csb search "Stripe webhook"         # 全文搜索所有本地历史对话（支持中英文）
 csb handoff <session-id>            # 打印结构化交接 Markdown（支持 --level brief|standard|full）
 csb fork <session-id> --to-cwd ...  # 执行安全 Clean Fork 并打印 claude --resume 命令
+csb sync-sidebar --dry-run          # 预览账号 A → B 侧边栏差异与自动去重结果
+csb sync-sidebar                    # 一键批量把旧账号侧边栏同步到当前活跃新账号（自动去重）
 csb install-mcp                     # 自动备份原配置并一键挂载本地 MCP
 csb uninstall-mcp                   # 安全移除 MCP 配置
 csb mcp                             # 以 stdio JSON-RPC 2.0 模式运行本地 MCP 服务

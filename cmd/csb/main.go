@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"claude-session-bridge/internal/config"
+	"claude-session-bridge/internal/desktop"
 	"claude-session-bridge/internal/installer"
 	"claude-session-bridge/internal/mcp"
 	"claude-session-bridge/internal/sanitizer"
@@ -20,7 +21,7 @@ import (
 	"claude-session-bridge/internal/web"
 )
 
-const version = "1.0.1"
+const version = "1.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -44,6 +45,8 @@ func main() {
 		runHandoff(args)
 	case "fork":
 		runFork(args)
+	case "sync-sidebar":
+		runSyncSidebar(args)
 	case "install-mcp":
 		runInstallMCP(args)
 	case "uninstall-mcp":
@@ -235,6 +238,104 @@ func runFork(args []string) {
 	fmt.Printf("   Resume:    %s\n", res.ResumeCommand)
 }
 
+func runSyncSidebar(args []string) {
+	fs := flag.NewFlagSet("sync-sidebar", flag.ExitOnError)
+	fromAcc := fs.String("from", "", "Source Desktop account UUID prefix (default: 2nd most recent workspace)")
+	toAcc := fs.String("to", "", "Target Desktop account UUID prefix (default: most recent workspace)")
+	dryRun := fs.Bool("dry-run", false, "Preview diff without writing files")
+	_ = fs.Parse(args)
+
+	wss := desktop.DetectWorkspaces()
+	if len(wss) < 2 {
+		fmt.Fprintf(os.Stderr, "Need at least 2 Claude Desktop account workspaces under %s (found %d)\n", desktop.SessionsRootDir(), len(wss))
+		os.Exit(1)
+	}
+
+	pick := func(prefix string, fallback int) desktop.Workspace {
+		if prefix != "" {
+			p := strings.ToLower(strings.TrimSpace(prefix))
+			for _, ws := range wss {
+				if strings.HasPrefix(strings.ToLower(ws.AccountUUID), p) || strings.HasPrefix(strings.ToLower(ws.ID), p) {
+					return ws
+				}
+			}
+		}
+		return wss[fallback]
+	}
+
+	targetWS := pick(*toAcc, 0)
+	sourceWS := pick(*fromAcc, 1)
+	if sourceWS.DirPath == targetWS.DirPath {
+		fmt.Fprintln(os.Stderr, "Source and target workspaces cannot be the same.")
+		os.Exit(1)
+	}
+
+	_, st := loadStore()
+	_, _ = st.Refresh()
+	var projDirs []string
+	for _, src := range st.Sources() {
+		if src.Exists && src.ProjectsDir != "" {
+			projDirs = append(projDirs, src.ProjectsDir)
+		}
+	}
+	lookup := map[string]string{}
+	for _, sum := range st.ListSessions("", "", "", 0) {
+		lookup[sum.SessionID] = sum.FilePath
+	}
+
+	diff, err := desktop.DiffWorkspaces(sourceWS.DirPath, targetWS.DirPath, projDirs, lookup)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Diff failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Source account: %s (%d sessions)\n", sourceWS.AccountUUID, diff.TotalSource)
+	fmt.Printf("Target account: %s\n", targetWS.AccountUUID)
+	fmt.Printf("Pending to migrate: %d | Auto-deduped (already exists): %d | Missing local .jsonl: %d\n",
+		diff.PendingCount, diff.DuplicateCount, diff.MissingFileCount)
+
+	if *dryRun || diff.PendingCount == 0 {
+		for _, it := range diff.Items {
+			tag := "PENDING"
+			if it.AlreadyInTarget {
+				tag = "SKIP-DUP"
+			} else if !it.JSONLExists {
+				tag = "NO-JSONL"
+			}
+			fmt.Printf("  [%-8s] %s (%s)\n", tag, it.Title, it.ProjectName)
+		}
+		return
+	}
+
+	var batchItems []desktop.BatchPushItem
+	for _, it := range diff.Items {
+		if !it.AlreadyInTarget && it.JSONLExists {
+			batchItems = append(batchItems, desktop.BatchPushItem{
+				SourceFilePath:     it.JSONLPath,
+				SourceCLISessionID: it.CLISessionID,
+				TargetCwd:          it.Cwd,
+				Title:              it.Title,
+				Model:              it.Model,
+			})
+		}
+	}
+
+	res, err := desktop.BatchPushToDesktopSidebar(desktop.BatchPushOptions{
+		TargetWorkspaceDir: targetWS.DirPath,
+		SkipDuplicates:     true,
+		Items:              batchItems,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Batch migrate failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("✅ Migrated: %d | Skipped duplicates: %d | Failed: %d | Thinking blocks cleaned: %d\n",
+		res.MigratedCount, res.SkippedCount, res.FailedCount, res.TotalThinkingDrop)
+	if res.DesktopRunning {
+		fmt.Println("⚠️  Claude Desktop is currently running. Fully quit (Cmd+Q / tray Exit) and reopen to see all migrated sessions.")
+	}
+}
+
 func runInstallMCP(args []string) {
 	fs := flag.NewFlagSet("install-mcp", flag.ExitOnError)
 	target := fs.String("target", "all", "Target ID: all, claude-cli, claude-desktop, claude-env")
@@ -344,6 +445,8 @@ Usage:
                                    Generate structured handoff Markdown
   csb fork <id> [--to-cwd <dir>] [--to-config <dir>] [--title <title>]
                                    Create a sanitized Clean Fork (.jsonl) for claude --resume
+  csb sync-sidebar [--from <acc>] [--to <acc>] [--dry-run]
+                                   Batch-migrate Claude Desktop Code sidebar from Account A to B with auto-dedupe
   csb install-mcp [--target all|claude-cli|claude-desktop]
                                    Safely back up config and mount local MCP Server
   csb uninstall-mcp [--target all|claude-cli|claude-desktop]

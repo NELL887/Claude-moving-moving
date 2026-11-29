@@ -72,7 +72,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/mcp/install", s.handleMCPInstall)
 	s.mux.HandleFunc("/api/mcp/uninstall", s.handleMCPUninstall)
 	s.mux.HandleFunc("/api/desktop/workspaces", s.handleDesktopWorkspaces)
+	s.mux.HandleFunc("/api/desktop/diff", s.handleDesktopDiff)
 	s.mux.HandleFunc("/api/desktop/push", s.handleDesktopPush)
+	s.mux.HandleFunc("/api/desktop/batch-push", s.handleDesktopBatchPush)
 	s.mux.Handle("/", fileServer)
 }
 
@@ -81,7 +83,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	sessions := s.store.ListSessions("", "", "", 0)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
-		"version":      "1.0.1",
+		"version":      "1.1.0",
 		"os":           runtime.GOOS,
 		"arch":         runtime.GOARCH,
 		"executable":   exe,
@@ -431,9 +433,46 @@ func (s *Server) handleMCPUninstall(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDesktopWorkspaces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"root":       desktop.SessionsRootDir(),
-		"workspaces": desktop.DetectWorkspaces(),
+		"root":           desktop.SessionsRootDir(),
+		"desktopRunning": desktop.IsClaudeDesktopRunning(),
+		"workspaces":     desktop.DetectWorkspaces(),
 	})
+}
+
+func (s *Server) buildJSONLLookup() ([]string, map[string]string) {
+	var projDirs []string
+	for _, src := range s.store.Sources() {
+		if src.Exists && src.ProjectsDir != "" {
+			projDirs = append(projDirs, src.ProjectsDir)
+		}
+	}
+	lookup := map[string]string{}
+	for _, sum := range s.store.ListSessions("", "", "", 0) {
+		if sum.SessionID != "" && sum.FilePath != "" {
+			lookup[sum.SessionID] = sum.FilePath
+		}
+	}
+	return projDirs, lookup
+}
+
+func (s *Server) handleDesktopDiff(w http.ResponseWriter, r *http.Request) {
+	sourceDir := strings.TrimSpace(r.URL.Query().Get("sourceDir"))
+	targetDir := strings.TrimSpace(r.URL.Query().Get("targetDir"))
+	if sourceDir == "" || targetDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sourceDir and targetDir are required"})
+		return
+	}
+	if sourceDir == targetDir {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "来源账号和目标账号不能相同"})
+		return
+	}
+	projDirs, lookup := s.buildJSONLLookup()
+	diff, err := desktop.DiffWorkspaces(sourceDir, targetDir, projDirs, lookup)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, diff)
 }
 
 func (s *Server) handleDesktopPush(w http.ResponseWriter, r *http.Request) {
@@ -442,10 +481,11 @@ func (s *Server) handleDesktopPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ID           string `json:"id"`
-		WorkspaceDir string `json:"workspaceDir"`
-		TargetCwd    string `json:"targetCwd"`
-		Title        string `json:"title"`
+		ID              string `json:"id"`
+		WorkspaceDir    string `json:"workspaceDir"`
+		TargetCwd       string `json:"targetCwd"`
+		Title           string `json:"title"`
+		SkipIfDuplicate bool   `json:"skipIfDuplicate"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
@@ -465,11 +505,70 @@ func (s *Server) handleDesktopPush(w http.ResponseWriter, r *http.Request) {
 		cwd = sum.Cwd
 	}
 	res, err := desktop.PushToDesktopSidebar(desktop.PushOptions{
-		SourceFilePath: sum.FilePath,
-		WorkspaceDir:   req.WorkspaceDir,
-		TargetCwd:      cwd,
-		Title:          title,
-		Model:          sum.Model,
+		SourceFilePath:     sum.FilePath,
+		SourceCLISessionID: sum.SessionID,
+		WorkspaceDir:       req.WorkspaceDir,
+		TargetCwd:          cwd,
+		Title:              title,
+		Model:              sum.Model,
+		SkipIfDuplicate:    req.SkipIfDuplicate,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_, _ = s.store.Refresh()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"desktopRunning": desktop.IsClaudeDesktopRunning(),
+		"result":         res,
+	})
+}
+
+func (s *Server) handleDesktopBatchPush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		TargetWorkspaceDir string                  `json:"targetWorkspaceDir"`
+		TargetConfigDir    string                  `json:"targetConfigDir"`
+		SkipDuplicates     *bool                   `json:"skipDuplicates"`
+		SessionIDs         []string                `json:"sessionIds"`
+		Items              []desktop.BatchPushItem `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	skipDup := true
+	if req.SkipDuplicates != nil {
+		skipDup = *req.SkipDuplicates
+	}
+
+	items := req.Items
+	// Support passing store session IDs (from middle-pane multi-select)
+	for _, sid := range req.SessionIDs {
+		if sum, ok := s.store.GetSessionSummary(sid); ok {
+			items = append(items, desktop.BatchPushItem{
+				SourceFilePath:     sum.FilePath,
+				SourceCLISessionID: sum.SessionID,
+				TargetCwd:          sum.Cwd,
+				Title:              sum.Title,
+				Model:              sum.Model,
+			})
+		}
+	}
+	if len(items) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请至少选择一条要迁移的会话"})
+		return
+	}
+
+	res, err := desktop.BatchPushToDesktopSidebar(desktop.BatchPushOptions{
+		TargetWorkspaceDir: req.TargetWorkspaceDir,
+		TargetConfigDir:    req.TargetConfigDir,
+		SkipDuplicates:     skipDup,
+		Items:              items,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

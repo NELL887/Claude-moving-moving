@@ -14,6 +14,10 @@ import (
 
 func TestMCPStdioLifecycleAndTools(t *testing.T) {
 	tmp := t.TempDir()
+	// Isolate HOME during test so DiscoverSources does not scan the developer's real ~/.claude
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	projDir := filepath.Join(tmp, "claude-a", "projects", "-Users-demo-shop")
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatal(err)

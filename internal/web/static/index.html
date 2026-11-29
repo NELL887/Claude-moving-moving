@@ -25,6 +25,9 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="btn-batch-modal" class="btn btn-primary" title="对比两个桌面账号的侧边栏并一键批量迁移（自动去重）">
+          🚚 <span data-i18n="batchMigrate">批量搬家 (A→B)</span>
+        </button>
         <button id="btn-mcp-modal" class="btn btn-accent" title="一键挂载本地 MCP 到 Claude CLI / Desktop / IDE">
           🔌 <span data-i18n="mcpSetup">MCP 通用接入</span>
         </button>
@@ -70,10 +73,20 @@
             <span id="list-heading" data-i18n="allSessions">全部本地会话</span>
             <span id="session-count" class="badge">0</span>
           </div>
-          <div class="toolbar-meta" id="scan-time"></div>
+          <div class="toolbar-right">
+            <button id="btn-toggle-select" class="btn-mini" title="开启多选模式，批量推送选中会话到 Desktop 侧边栏">☑️ 多选</button>
+            <div class="toolbar-meta" id="scan-time"></div>
+          </div>
         </div>
         <div id="session-list" class="session-list">
           <div class="empty-state">正在扫描本地 Claude Code 会话…</div>
+        </div>
+        <div id="batch-bar" class="batch-bar hidden">
+          <span id="batch-bar-count">已选 0 条</span>
+          <div style="display:flex;gap:6px">
+            <button id="btn-select-all-list" class="btn-mini">全选</button>
+            <button id="btn-batch-push-selected" class="btn btn-primary" style="padding:4px 10px;font-size:12px">📌 批量推送到侧边栏</button>
+          </div>
         </div>
       </section>
 
@@ -147,6 +160,56 @@
           <div class="callout-label">新账号接力示例指令：</div>
           <code>请用 claude-session-bridge 读取我在这个项目里最近一次对话的进度，核对当前代码后继续完成剩下的任务。</code>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Account A -> B Batch Sidebar Migration with Auto-Dedupe -->
+  <div id="modal-batch-migrate" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3>🚚 账号 A → 账号 B 侧边栏一键批量迁移（自动去重）</h3>
+        <button class="icon-btn modal-close" data-close="modal-batch-migrate">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          自动对比两个 Claude Desktop 账号的 <strong>Code 侧边栏</strong>：已存在的对话自动标灰去重，未迁移的对话一键批量完成 <strong>Clean Fork 签名清洗</strong>、断链修复并写入目标账号侧边栏（全程零 Cookie 接触）。
+        </p>
+
+        <div class="account-picker-grid">
+          <div class="form-group" style="margin-bottom:0">
+            <label>📤 来源旧账号（账号 A）</label>
+            <select id="batch-source-ws" class="select-full"></select>
+          </div>
+          <div class="arrow-sep">➔</div>
+          <div class="form-group" style="margin-bottom:0">
+            <label>📥 目标新账号（账号 B）</label>
+            <select id="batch-target-ws" class="select-full"></select>
+          </div>
+        </div>
+
+        <div id="batch-stats-bar" class="stats-bar hidden"></div>
+
+        <div class="batch-controls">
+          <input id="batch-filter-input" type="text" placeholder="按标题或项目筛选待迁移会话..." />
+          <button id="btn-batch-check-pending" class="btn btn-ghost">全选未迁移</button>
+          <button id="btn-batch-uncheck-all" class="btn btn-ghost">取消全选</button>
+          <label class="checkbox-inline" title="勾选后遇到目标账号已存在的会话将自动跳过">
+            <input id="batch-skip-dup" type="checkbox" checked />
+            <span>自动跳过重复</span>
+          </label>
+        </div>
+
+        <div id="batch-diff-list" class="diff-list">
+          <div class="empty-state" style="padding:20px">正在扫描桌面端账号目录…</div>
+        </div>
+
+        <div class="modal-footer-split">
+          <span id="batch-selected-summary" style="font-size:12.5px;color:var(--text-muted)">已勾选 0 条</span>
+          <button id="btn-run-batch-migrate" class="btn btn-primary">🚚 开始一键批量迁移</button>
+        </div>
+
+        <div id="batch-migrate-result" class="result-box hidden"></div>
       </div>
     </div>
   </div>

@@ -8,12 +8,15 @@
     selectedSessionId: '',
     activeDetail: null,
     searchQuery: '',
+    selectMode: false,
+    selectedIds: new Set(),
     lang: localStorage.getItem('csb_lang') || 'zh',
     theme: localStorage.getItem('csb_theme') || 'dark',
   };
 
   const i18n = {
     zh: {
+      batchMigrate: '批量搬家 (A→B)',
       mcpSetup: 'MCP 通用接入',
       sourcesImport: '目录 / 跨机导入',
       sources: '配置来源',
@@ -28,6 +31,7 @@
       noSessions: '没有找到匹配的本地 Claude Code 会话',
     },
     en: {
+      batchMigrate: 'Batch Move (A→B)',
       mcpSetup: 'MCP Setup',
       sourcesImport: 'Sources / Import',
       sources: 'Config Sources',
@@ -224,21 +228,50 @@
       const card = document.createElement('div');
       card.className = `session-card ${state.selectedSessionId === s.id ? 'active' : ''}`;
       card.dataset.id = s.id;
+      const checked = state.selectedIds.has(s.id) ? 'checked' : '';
+      const checkboxHtml = state.selectMode
+        ? `<input type="checkbox" class="session-checkbox" data-sid="${escapeHtml(s.id)}" ${checked} />`
+        : '';
       card.innerHTML = `
-        <div class="session-title">${escapeHtml(s.title)}</div>
-        <div class="session-snippet">${escapeHtml(hit.snippet || s.firstPrompt || '')}</div>
-        <div class="session-foot">
-          <span class="pill pill-proj">${escapeHtml(s.projectName)}</span>
-          <span class="pill">${s.turnCount} ${t('turns')}</span>
-          <span class="pill">~${Math.round((s.estimatedTokens || 0) / 100) / 10}k tok</span>
-          ${s.hasThinking ? '<span class="pill pill-think">Thinking</span>' : ''}
-          ${s.sourceId !== 'default' ? `<span class="pill pill-src">${escapeHtml(s.sourceLabel)}</span>` : ''}
-          <span style="margin-left:auto">${formatRelTime(s.updatedAt)}</span>
+        <div class="session-card-row">
+          ${checkboxHtml}
+          <div style="flex:1;min-width:0">
+            <div class="session-title">${escapeHtml(s.title)}</div>
+            <div class="session-snippet">${escapeHtml(hit.snippet || s.firstPrompt || '')}</div>
+            <div class="session-foot">
+              <span class="pill pill-proj">${escapeHtml(s.projectName)}</span>
+              <span class="pill">${s.turnCount} ${t('turns')}</span>
+              <span class="pill">~${Math.round((s.estimatedTokens || 0) / 100) / 10}k tok</span>
+              ${s.hasThinking ? '<span class="pill pill-think">Thinking</span>' : ''}
+              ${s.sourceId !== 'default' ? `<span class="pill pill-src">${escapeHtml(s.sourceLabel)}</span>` : ''}
+              <span style="margin-left:auto">${formatRelTime(s.updatedAt)}</span>
+            </div>
+          </div>
         </div>
       `;
-      card.onclick = () => selectSession(s.id);
+      card.onclick = (ev) => {
+        if (state.selectMode) {
+          if (ev.target.tagName !== 'INPUT') {
+            const cb = card.querySelector('.session-checkbox');
+            cb.checked = !cb.checked;
+          }
+          const cb = card.querySelector('.session-checkbox');
+          if (cb.checked) state.selectedIds.add(s.id);
+          else state.selectedIds.delete(s.id);
+          updateBatchBar();
+          return;
+        }
+        selectSession(s.id);
+      };
       listEl.appendChild(card);
     });
+    updateBatchBar();
+  }
+
+  function updateBatchBar() {
+    $('batch-bar').classList.toggle('hidden', !state.selectMode);
+    $('btn-toggle-select').classList.toggle('active', state.selectMode);
+    $('batch-bar-count').textContent = `已选 ${state.selectedIds.size} 条`;
   }
 
   async function selectSession(id) {
@@ -457,7 +490,7 @@
       $('search-input').focus();
       $('search-input').select();
     } else if (e.key === 'Escape') {
-      ['modal-mcp', 'modal-fork', 'modal-sources', 'modal-desktop-push'].forEach(closeModal);
+      ['modal-mcp', 'modal-fork', 'modal-sources', 'modal-desktop-push', 'modal-batch-migrate'].forEach(closeModal);
     }
   });
 
@@ -487,6 +520,281 @@
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     localStorage.setItem('csb_theme', state.theme);
     applyThemeAndLang();
+  };
+
+  // Multi-select mode in middle pane
+  $('btn-toggle-select').onclick = () => {
+    state.selectMode = !state.selectMode;
+    if (!state.selectMode) state.selectedIds.clear();
+    loadSessions();
+  };
+
+  $('btn-select-all-list').onclick = () => {
+    const allSelected = state.results.length > 0 && state.results.every((r) => state.selectedIds.has(r.session.id));
+    if (allSelected) {
+      state.selectedIds.clear();
+    } else {
+      state.results.forEach((r) => state.selectedIds.add(r.session.id));
+    }
+    loadSessions();
+  };
+
+  $('btn-batch-push-selected').onclick = async () => {
+    if (state.selectedIds.size === 0) return showToast('请先勾选至少一条会话');
+    await openBatchMigrateModal('selected');
+  };
+
+  // Account A -> B Batch Migration Modal
+  const batchState = {
+    mode: 'diff', // 'diff' or 'selected'
+    workspaces: [],
+    diff: null,
+    checkedKeys: new Set(),
+    filterText: '',
+  };
+
+  async function openBatchMigrateModal(mode = 'diff') {
+    batchState.mode = mode;
+    batchState.checkedKeys.clear();
+    batchState.filterText = '';
+    $('batch-filter-input').value = '';
+    $('batch-migrate-result').classList.add('hidden');
+    openModal('modal-batch-migrate');
+
+    try {
+      const data = await api('/api/desktop/workspaces');
+      batchState.workspaces = data.workspaces || [];
+      const srcSel = $('batch-source-ws');
+      const tgtSel = $('batch-target-ws');
+      srcSel.innerHTML = '';
+      tgtSel.innerHTML = '';
+
+      if (batchState.workspaces.length === 0) {
+        $('batch-diff-list').innerHTML = `<div class="empty-state" style="padding:24px">未检测到 Claude Desktop 本地 Code 目录（${escapeHtml(data.root || '')}）。请先在 Claude Desktop 打开一次 Code 标签页。</div>`;
+        $('batch-stats-bar').classList.add('hidden');
+        return;
+      }
+
+      if (mode === 'selected') {
+        const opt = document.createElement('option');
+        opt.value = '__selected__';
+        opt.textContent = `☑️ 当前列表手动勾选的 ${state.selectedIds.size} 条会话`;
+        srcSel.appendChild(opt);
+      }
+
+      batchState.workspaces.forEach((ws) => {
+        const label = `账号 ${ws.accountUuid.slice(0, 8)}… (${ws.sessionCount}条${ws.isMostRecent ? ' · ★最近活跃' : ''})`;
+        const o1 = document.createElement('option');
+        o1.value = ws.dirPath;
+        o1.textContent = label;
+        srcSel.appendChild(o1);
+
+        const o2 = document.createElement('option');
+        o2.value = ws.dirPath;
+        o2.textContent = label;
+        tgtSel.appendChild(o2);
+      });
+
+      // Smart defaults: Target = most recent (Account B), Source = 2nd most recent (Account A)
+      tgtSel.value = batchState.workspaces[0].dirPath;
+      if (mode === 'selected') {
+        srcSel.value = '__selected__';
+      } else if (batchState.workspaces.length >= 2) {
+        srcSel.value = batchState.workspaces[1].dirPath;
+      } else {
+        srcSel.value = batchState.workspaces[0].dirPath;
+      }
+
+      await refreshBatchDiff();
+    } catch (err) {
+      $('batch-diff-list').innerHTML = `<div class="empty-state" style="color:var(--danger)">加载失败: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function refreshBatchDiff() {
+    const srcVal = $('batch-source-ws').value;
+    const tgtVal = $('batch-target-ws').value;
+    const listEl = $('batch-diff-list');
+    const statsEl = $('batch-stats-bar');
+    batchState.checkedKeys.clear();
+
+    if (srcVal === '__selected__') {
+      const picked = state.results.filter((r) => state.selectedIds.has(r.session.id)).map((r) => r.session);
+      batchState.diff = {
+        totalSource: picked.length,
+        pendingCount: picked.length,
+        duplicateCount: 0,
+        missingFileCount: 0,
+        desktopRunning: false,
+        items: picked.map((s) => ({
+          cliSessionId: s.sessionId,
+          jsonlPath: s.filePath,
+          jsonlExists: true,
+          title: s.title,
+          cwd: s.cwd,
+          projectName: s.projectName,
+          model: s.model,
+          completedTurns: s.turnCount,
+          lastActivity: s.updatedAt,
+          alreadyInTarget: false,
+          storeId: s.id,
+        })),
+      };
+      batchState.diff.items.forEach((it) => batchState.checkedKeys.add(it.cliSessionId));
+      statsEl.classList.remove('hidden');
+      statsEl.innerHTML = `<span class="pill pill-proj">手动多选 ${picked.length} 条</span><span class="pill" style="background:var(--green-soft);color:var(--green)">推送时将自动检测并跳过目标账号已存在的重复会话</span>`;
+      renderBatchDiffItems();
+      return;
+    }
+
+    if (!srcVal || !tgtVal || srcVal === tgtVal) {
+      statsEl.classList.add('hidden');
+      listEl.innerHTML = '<div class="empty-state" style="padding:24px">请选择两个<strong>不同</strong>的账号作为来源账号 A 与目标账号 B（本机需至少在 Claude Desktop 登录过 2 个账号，或用中栏「☑️ 多选」推送任意本地会话）。</div>';
+      updateBatchSelectedSummary();
+      return;
+    }
+
+    listEl.innerHTML = '<div class="empty-state" style="padding:20px">正在比对两个账号的侧边栏并自动去重…</div>';
+    try {
+      const diff = await api(`/api/desktop/diff?sourceDir=${encodeURIComponent(srcVal)}&targetDir=${encodeURIComponent(tgtVal)}`);
+      batchState.diff = diff;
+      (diff.items || []).forEach((it) => {
+        if (!it.alreadyInTarget && it.jsonlExists) {
+          batchState.checkedKeys.add(it.cliSessionId);
+        }
+      });
+
+      statsEl.classList.remove('hidden');
+      statsEl.innerHTML = `
+        <span class="pill">来源共 ${diff.totalSource} 条</span>
+        <span class="pill" style="background:var(--blue-soft);color:var(--blue)">✨ 待迁移 ${diff.pendingCount} 条</span>
+        <span class="pill" style="background:var(--green-soft);color:var(--green)">✓ 已存在自动去重 ${diff.duplicateCount} 条</span>
+        ${diff.missingFileCount > 0 ? `<span class="pill">⚠️ 无本地文件 ${diff.missingFileCount} 条</span>` : ''}
+        ${diff.desktopRunning ? '<span class="pill" style="background:var(--accent-soft);color:var(--accent)">💡 检测到 Claude Desktop 运行中，迁移后需完全重启生效</span>' : ''}
+      `;
+      renderBatchDiffItems();
+    } catch (err) {
+      listEl.innerHTML = `<div class="empty-state" style="color:var(--danger)">比对失败: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderBatchDiffItems() {
+    const listEl = $('batch-diff-list');
+    const items = (batchState.diff && batchState.diff.items) || [];
+    const kw = batchState.filterText.toLowerCase();
+    const visible = items.filter((it) => {
+      if (!kw) return true;
+      return (it.title || '').toLowerCase().includes(kw) || (it.projectName || '').toLowerCase().includes(kw) || (it.cwd || '').toLowerCase().includes(kw);
+    });
+
+    listEl.innerHTML = '';
+    if (visible.length === 0) {
+      listEl.innerHTML = '<div class="empty-state" style="padding:20px">没有匹配的会话记录</div>';
+      updateBatchSelectedSummary();
+      return;
+    }
+
+    visible.forEach((it) => {
+      const row = document.createElement('label');
+      row.className = `diff-item ${it.alreadyInTarget ? 'is-dup' : ''}`;
+      const checked = batchState.checkedKeys.has(it.cliSessionId) ? 'checked' : '';
+      const disabled = !it.jsonlExists ? 'disabled' : '';
+      let badge = '<span class="pill" style="background:var(--blue-soft);color:var(--blue)">✨ 待迁移</span>';
+      if (!it.jsonlExists) {
+        badge = '<span class="pill">⚠️ 缺少 .jsonl</span>';
+      } else if (it.alreadyInTarget) {
+        badge = `<span class="pill" style="background:var(--green-soft);color:var(--green)" title="${escapeHtml(it.duplicateReason || '')}">✓ 已存在（去重）</span>`;
+      }
+      row.innerHTML = `
+        <input type="checkbox" ${checked} ${disabled} style="accent-color:var(--accent)" />
+        <div class="diff-item-body">
+          <div class="diff-item-title">${escapeHtml(it.title)}</div>
+          <div class="diff-item-meta">${escapeHtml(it.projectName || '-')} · ${escapeHtml(it.cwd || '')} · ${formatRelTime(it.lastActivity)}</div>
+        </div>
+        ${badge}
+      `;
+      const cb = row.querySelector('input[type="checkbox"]');
+      cb.onchange = () => {
+        if (cb.checked) batchState.checkedKeys.add(it.cliSessionId);
+        else batchState.checkedKeys.delete(it.cliSessionId);
+        updateBatchSelectedSummary();
+      };
+      listEl.appendChild(row);
+    });
+    updateBatchSelectedSummary();
+  }
+
+  function updateBatchSelectedSummary() {
+    $('batch-selected-summary').textContent = `已勾选 ${batchState.checkedKeys.size} 条待迁移会话`;
+  }
+
+  $('btn-batch-modal').onclick = () => openBatchMigrateModal('diff');
+  $('batch-source-ws').onchange = () => refreshBatchDiff();
+  $('batch-target-ws').onchange = () => refreshBatchDiff();
+  $('batch-filter-input').oninput = (e) => {
+    batchState.filterText = e.target.value.trim();
+    renderBatchDiffItems();
+  };
+  $('btn-batch-check-pending').onclick = () => {
+    batchState.checkedKeys.clear();
+    ((batchState.diff && batchState.diff.items) || []).forEach((it) => {
+      if (!it.alreadyInTarget && it.jsonlExists) batchState.checkedKeys.add(it.cliSessionId);
+    });
+    renderBatchDiffItems();
+  };
+  $('btn-batch-uncheck-all').onclick = () => {
+    batchState.checkedKeys.clear();
+    renderBatchDiffItems();
+  };
+
+  $('btn-run-batch-migrate').onclick = async () => {
+    const tgtVal = $('batch-target-ws').value;
+    if (!tgtVal) return showToast('请选择目标新账号');
+    const items = ((batchState.diff && batchState.diff.items) || []).filter((it) => batchState.checkedKeys.has(it.cliSessionId));
+    if (items.length === 0) return showToast('请先勾选至少一条要迁移的会话');
+
+    const btn = $('btn-run-batch-migrate');
+    btn.disabled = true;
+    btn.textContent = `正在清洗并迁移 ${items.length} 条…`;
+    try {
+      const payload = {
+        targetWorkspaceDir: tgtVal,
+        skipDuplicates: $('batch-skip-dup').checked,
+        items: items.map((it) => ({
+          sourceFilePath: it.jsonlPath,
+          sourceCliSessionId: it.cliSessionId,
+          targetCwd: it.cwd,
+          title: it.title,
+          model: it.model,
+        })),
+      };
+      const res = await api('/api/desktop/batch-push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const r = res.result;
+      const box = $('batch-migrate-result');
+      box.classList.remove('hidden');
+      const restartTip = r.desktopRunning
+        ? '<br/>⚠️ <b>检测到 Claude Desktop 正在运行</b>：请完全退出（macOS 按 <code>Cmd+Q</code> / Windows 托盘退出）后重开，即可在新账号侧边栏看到全部对话！'
+        : '<br/>下一步：打开 Claude Desktop 即可在新账号的 Code 左侧边栏看到全部已迁移对话！';
+      box.innerHTML = `
+        <strong>✅ 批量搬家完成！</strong><br/>
+        成功迁移 <b>${r.migratedCount}</b> 条 · 自动跳过重复 <b>${r.skippedCount}</b> 条 · 失败 <b>${r.failedCount}</b> 条 · 共清洗 <b>${r.totalThinkingDropped}</b> 个 Thinking 签名块。${restartTip}
+      `;
+      state.selectedIds.clear();
+      await renderAllLists();
+      if ($('batch-source-ws').value !== '__selected__') {
+        await refreshBatchDiff();
+      }
+      showToast(`🚚 批量搬家完成：成功 ${r.migratedCount} 条，去重跳过 ${r.skippedCount} 条`);
+    } catch (err) {
+      showToast('批量迁移失败: ' + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🚚 开始一键批量迁移';
+    }
   };
 
   $('btn-mcp-modal').onclick = async () => {
@@ -717,6 +1025,7 @@
     }
     const modal = qp.get('modal');
     if (modal === 'desktop-push') $('btn-open-desktop-push').click();
+    else if (modal === 'batch-migrate') $('btn-batch-modal').click();
     else if (modal === 'mcp') $('btn-mcp-modal').click();
     else if (modal === 'fork') $('btn-open-fork').click();
     else if (modal === 'sources') $('btn-sources-modal').click();
